@@ -1,0 +1,101 @@
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+%global _binary_payload w6.zstdio
+
+Name:           claude-desktop
+Version:        @VERSION@
+Release:        @RELEASE@%{?dist}
+Summary:        Desktop application for Claude.ai
+License:        Proprietary
+URL:            https://claude.ai
+Source0:        claude-desktop.deb
+BuildArch:      x86_64
+BuildRequires:  dpkg
+# Bundled Electron libraries are private; do not export their SONAMEs or
+# resolve Debian-specific bundled binaries as Fedora package dependencies.
+AutoReqProv:    no
+Requires:       glibc >= 2.34
+Requires:       gtk3
+Requires:       libnotify
+Requires:       nss
+Requires:       xdg-utils
+Requires:       at-spi2-core
+Requires:       libdrm
+Requires:       mesa-libgbm
+Requires:       libxcb
+Requires:       libsecret
+Requires:       glib2
+Requires:       libXtst
+Requires:       libuuid
+Requires:       pipewire-libs
+Requires:       xdg-desktop-portal
+Requires:       (xdg-desktop-portal-kde or xdg-desktop-portal-gtk or xdg-desktop-portal-gnome)
+Recommends:     alsa-lib
+Recommends:     libayatana-appindicator-gtk3
+Recommends:     ca-certificates
+Recommends:     (gnome-keyring or plasma-workspace)
+Recommends:     gjs
+Recommends:     bubblewrap
+Recommends:     socat
+Recommends:     openssh-clients
+Recommends:     qemu-system-x86
+Recommends:     edk2-ovmf
+Recommends:     virtiofsd
+
+%description
+Claude Desktop repackaged locally from Anthropic's official amd64 DEB for
+Fedora and Nobara. Application binaries remain unchanged. Debian APT setup
+and Ubuntu AppArmor policy are omitted. This is a community repackaging,
+not an official Anthropic RPM.
+
+%prep
+
+%build
+
+%install
+mkdir -p "%{buildroot}"
+dpkg-deb -x "%{SOURCE0}" "%{buildroot}"
+rm -rf "%{buildroot}%{_datadir}/lintian"
+install -Dm0644 \
+  "%{buildroot}/usr/lib/claude-desktop/resources/linux-mime/com.anthropic.Claude.xml" \
+  "%{buildroot}%{_datadir}/mime/packages/com.anthropic.Claude.xml"
+chmod 4755 "%{buildroot}/usr/lib/claude-desktop/chrome-sandbox"
+
+# Materialize upstream's desktop integration without executing DEB scripts.
+# Optional on older releases; RPM owns these files for clean upgrades/removal.
+: > optional-files.list
+provider="%{buildroot}/usr/lib/claude-desktop/resources/gnome-search-provider"
+if [ -d "$provider" ]; then
+  install -Dm0644 "$provider/com.anthropic.Claude.search-provider.ini" \
+    "%{buildroot}%{_datadir}/gnome-shell/search-providers/com.anthropic.Claude.search-provider.ini"
+  install -Dm0644 "$provider/com.anthropic.Claude.SearchProvider.service" \
+    "%{buildroot}%{_datadir}/dbus-1/services/com.anthropic.Claude.SearchProvider.service"
+  printf '%%s\n' \
+    '%{_datadir}/gnome-shell/search-providers/com.anthropic.Claude.search-provider.ini' \
+    '%{_datadir}/dbus-1/services/com.anthropic.Claude.SearchProvider.service' >> optional-files.list
+fi
+if [ -x "%{buildroot}/usr/lib/claude-desktop/resources/bin/ccd" ]; then
+  ln -sfn ../lib/claude-desktop/resources/bin/ccd "%{buildroot}%{_bindir}/ccd"
+  printf '%%s\n' '%{_bindir}/ccd' >> optional-files.list
+fi
+
+%post
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q %{_datadir}/applications || :
+command -v update-mime-database >/dev/null 2>&1 && update-mime-database %{_datadir}/mime >/dev/null 2>&1 || :
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
+
+%postun
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q %{_datadir}/applications || :
+command -v update-mime-database >/dev/null 2>&1 && update-mime-database %{_datadir}/mime >/dev/null 2>&1 || :
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
+
+%files -f optional-files.list
+%defattr(-,root,root,-)
+%{_bindir}/claude-desktop
+/usr/lib/claude-desktop/
+%{_datadir}/applications/com.anthropic.Claude.desktop
+%{_datadir}/icons/hicolor/*/apps/claude-desktop.png
+%{_datadir}/pixmaps/claude-desktop.png
+%{_datadir}/mime/packages/com.anthropic.Claude.xml
+%doc %{_docdir}/claude-desktop/copyright

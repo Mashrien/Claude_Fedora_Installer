@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Build a local Fedora/Nobara RPM from an official Claude Desktop amd64 DEB."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlparse
+
+
+ROOT = Path(__file__).resolve().parent
+# Fail on dependency changes so a new upstream runtime requirement is not
+# silently dropped. The spec contains the corresponding Fedora dependencies.
+KNOWN_DEPENDENCIES = {
+    "libgtk-3-0", "libgtk-3-0t64", "libnotify4", "libnss3", "xdg-utils",
+    "libatspi2.0-0", "libatspi2.0-0t64", "libdrm2", "libgbm1", "libxcb-dri3-0",
+    "libsecret-1-0", "kde-cli-tools", "kde-runtime", "trash-cli",
+    "libglib2.0-bin", "gvfs", "libc6", "libxtst6", "libuuid1",
+    "libpipewire-0.3-0", "libpipewire-0.3-0t64", "xdg-desktop-portal",
+    "xdg-desktop-portal-gtk", "xdg-desktop-portal-gnome", "xdg-desktop-portal-kde",
+}
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def acquire(source, directory):
+    """Download with TLS enforcement, or use a local file without modifying it."""
+    if "://" not in source:
+        path = Path(source).expanduser().resolve(strict=True)
+        if not path.is_file():
+            raise ValueError("Input must be a regular DEB file")
+        return path
+    url = urlparse(source)
+    if (url.scheme != "https" or url.hostname != "downloads.claude.ai"
+            or url.username or url.password or url.port not in (None, 443)):
+        raise ValueError("Download URLs must use https://downloads.claude.ai/")
+    target = directory / "claude-desktop.deb"
+    subprocess.run([
+        "curl", "--fail", "--location", "--proto", "=https", "--proto-redir",
+        "=https", "--retry", "3", "--connect-timeout", "30", "--output",
+        str(target), source,
+    ], check=True)
+    return target
+
+
+def metadata(deb):
+    fields = {key: run("dpkg-deb", "--field", str(deb), key)
+              for key in ("Package", "Version", "Architecture", "Depends")}
+    if fields["Package"] != "claude-desktop" or fields["Architecture"] != "amd64":
+        raise ValueError("Only the official claude-desktop amd64 package is supported")
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", fields["Version"]):
+        raise ValueError("Unexpected upstream version syntax; review before packaging")
+    names = set(re.findall(r"(?:^|[,|])\s*([a-z0-9][a-z0-9+.-]*)", fields["Depends"]))
+    unknown = names - KNOWN_DEPENDENCIES
+    if unknown:
+        raise ValueError("New upstream dependencies need Fedora mappings: " + ", ".join(sorted(unknown)))
+    # The old and current releases have only this versioned requirement.
+    # Do not silently accept a raised minimum or new version constraint.
+    constraints = re.findall(r"([a-z0-9+.-]+)\s*\(([^)]+)\)", fields["Depends"])
+    if any(name != "libc6" or " ".join(constraint.split()) != ">= 2.34"
+           for name, constraint in constraints):
+        raise ValueError("Upstream dependency version constraints changed; review the spec")
+    return fields
+
+
+def build(deb, fields, build_dir, release):
+    for name in ("SOURCES", "SPECS", "BUILD", "BUILDROOT", "RPMS", "SRPMS"):
+        (build_dir / name).mkdir()
+    staged = build_dir / "SOURCES/claude-desktop.deb"
+    # Copy rather than link: the input can be replaced during a build without
+    # modifying the frozen source used by rpmbuild.
+    shutil.copyfile(deb, staged)
+    spec = (ROOT / "packaging/claude-desktop.spec.in").read_text()
+    spec = spec.replace("@VERSION@", fields["Version"]).replace("@RELEASE@", release)
+    spec_path = build_dir / "SPECS/claude-desktop.spec"
+    spec_path.write_text(spec)
+    log_path = build_dir / "build.log"
+    print(f"Building Claude {fields['Version']}; log: {log_path}", flush=True)
+    with log_path.open("w") as log:
+        result = subprocess.run([
+            "rpmbuild", "-bb", "--define", f"_topdir {build_dir}",
+            "--define", f"_tmppath {build_dir}", str(spec_path),
+        ], stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-45:]), file=sys.stderr)
+        raise RuntimeError(f"RPM build failed; retained log and workspace: {build_dir}")
+    artifacts = list((build_dir / "RPMS/x86_64").glob("claude-desktop-*.rpm"))
+    if len(artifacts) != 1:
+        raise RuntimeError(f"Expected one RPM; found {len(artifacts)}")
+    artifact = artifacts[0]
+    actual = run("rpm", "-qp", "--qf", "%{NAME} %{VERSION} %{ARCH}", str(artifact))
+    expected = f"claude-desktop {fields['Version']} x86_64"
+    if actual != expected:
+        raise RuntimeError(f"RPM metadata mismatch: {actual}")
+    subprocess.run(["rpm", "--checksig", str(artifact)], check=True)
+    return artifact, staged
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", help="Official HTTPS download URL or local .deb path")
+    parser.add_argument("--sha256", help="Expected DEB SHA-256, if independently available")
+    parser.add_argument("--release", default="1.local", help="RPM release (default: 1.local)")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--work-dir", type=Path, default=ROOT / "build",
+                        help="Parent for retained per-build workspaces")
+    args = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.error("Run as your normal user; only installing the resulting RPM needs sudo")
+    if not re.fullmatch(r"[0-9]+(?:\.[A-Za-z0-9]+)*", args.release):
+        parser.error("Release must start with a number and contain dot-separated letters/numbers")
+    if args.sha256 and not re.fullmatch(r"[a-fA-F0-9]{64}", args.sha256):
+        parser.error("--sha256 must be exactly 64 hexadecimal digits")
+    missing = [tool for tool in ("curl", "dpkg-deb", "rpmbuild", "rpm") if not shutil.which(tool)]
+    if missing:
+        parser.error("Missing tools: " + ", ".join(missing) +
+                     ". Install prerequisites: sudo dnf install python3 curl dpkg rpm-build")
+    work = args.work_dir.expanduser().resolve()
+    # rpmbuild expands paths as macros/shell text in generated build scripts.
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(work)):
+        parser.error("--work-dir must use a path containing only letters, digits, / . _ -")
+    output = args.output_dir.expanduser().resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
+    build_dir = Path(tempfile.mkdtemp(prefix="claude-", dir=work))
+    try:
+        deb = acquire(args.source, build_dir)
+        source_sha = digest(deb)
+        if args.sha256 and source_sha != args.sha256.lower():
+            raise ValueError(f"DEB SHA-256 mismatch: received {source_sha}")
+        fields = metadata(deb)
+        artifact, staged = build(deb, fields, build_dir, args.release)
+        if digest(staged) != source_sha:
+            raise RuntimeError("Source changed while staging; refusing to publish the RPM")
+        target = output / artifact.name
+        # Refuse accidental replacement; a rebuild can use --release 2.local.
+        with target.open("xb") as destination, artifact.open("rb") as source:
+            shutil.copyfileobj(source, destination)
+        rpm_sha = digest(target)
+        manifest = {
+            "source": args.source, "deb_sha256": source_sha, "deb_metadata": fields,
+            "rpm": target.name, "rpm_sha256": rpm_sha,
+            "rpm_nevra": run("rpm", "-qp", "--qf", "%{NEVRA}", str(target)),
+            "build_log": str(build_dir / "build.log"),
+        }
+        target.with_suffix(".rpm.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        target.with_suffix(".rpm.sha256").write_text(f"{rpm_sha}  {target.name}\n")
+        print(f"\nRPM: {target}\nSHA-256: {rpm_sha}")
+        print(f"Install when ready: sudo dnf install {shlex.quote(str(target))}")
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"Error: {error}\nWorkspace retained: {build_dir}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
